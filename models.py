@@ -33,6 +33,7 @@ class ClientContextPayload(BaseModel):
     lastSubject: Optional[str] = None
     lastModuleId: Optional[int] = None
     lastModuleTitle: Optional[str] = None
+    forceRefresh: bool = False
 
 
 class CollectedStudentData(BaseModel):
@@ -176,3 +177,15 @@ class RecommendationFeedbackRequest(BaseModel):
     action: Literal["CLICKED", "STARTED", "COMPLETED", "DISMISSED", "HELPFUL"]
     rating: Optional[int] = Field(default=None, ge=1, le=5)
     comment: Optional[str] = None
+
+
+class ActivityCompletedEvent(BaseModel):
+    """Event emitted when a student completes an activity to invalidate stale cache entries."""
+
+    userId: int
+    activityId: Optional[int] = None
+    moduleId: Optional[int] = None
+    courseId: Optional[int] = None
+    subjectName: Optional[str] = None
+    scorePercentage: Optional[float] = None
+    source: Optional[str] = None

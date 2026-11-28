@@ -23,6 +23,7 @@ def _as_bool(raw: str) -> bool:
 class Settings:
     """Runtime settings loaded from environment variables."""
 
+    port: int = int(os.getenv("PORT", "8089"))
     tool_port: int = int(os.getenv("TOOL_PORT", "8001"))
     user_service_url: str = os.getenv("USER_SERVICE_URL", "http://localhost:8081").rstrip("/")
     course_service_url: str = os.getenv("COURSE_SERVICE_URL", "http://localhost:8082").rstrip("/")
@@ -33,6 +34,7 @@ class Settings:
         os.getenv("ENROLLMENT_SERVICE_URL", "http://localhost:8084"),
     ).rstrip("/")
     progress_service_url: str = os.getenv("PROGRESS_SERVICE_URL", "http://localhost:8088").rstrip("/")
+    notification_service_url: str = os.getenv("NOTIFICATION_SERVICE_URL", "").rstrip("/")
 
     http_timeout_seconds: float = float(os.getenv("SERVICE_HTTP_TIMEOUT_SECONDS", "2.5"))
 
