@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 
 from config import Settings, settings
 from models import (
+    ActivityCompletedEvent,
     BadgeOpportunity,
     ClientContextPayload,
     CollectedStudentData,
@@ -26,6 +27,7 @@ from models import (
 class SetupAndModelsTests(unittest.TestCase):
     def test_settings_defaults_match_microservices_architecture(self) -> None:
         cfg = Settings()
+        self.assertEqual(cfg.port, 8089)
         self.assertEqual(cfg.tool_port, 8001)
         self.assertEqual(cfg.user_service_url, "http://localhost:8081")
         self.assertEqual(cfg.course_service_url, "http://localhost:8082")
@@ -33,6 +35,7 @@ class SetupAndModelsTests(unittest.TestCase):
         self.assertEqual(cfg.enrollment_service_url, "http://localhost:8084")
         self.assertEqual(cfg.settings_service_url, "http://localhost:8084")
         self.assertEqual(cfg.progress_service_url, "http://localhost:8088")
+        self.assertEqual(cfg.notification_service_url, "")
         self.assertEqual(cfg.db_type, "auto")
         self.assertEqual(cfg.mysql_database, "recommendation_db")
         self.assertEqual(cfg.redis_host, "localhost")
@@ -91,6 +94,8 @@ class SetupAndModelsTests(unittest.TestCase):
         self.assertEqual(bundle.storageBackend, "mysql")
         fb = RecommendationFeedbackRequest(action="DISMISSED", rating=4, comment="Too easy")
         self.assertEqual(fb.action, "DISMISSED")
+        evt = ActivityCompletedEvent(userId=5, activityId=101, subjectName="Mathematics", scorePercentage=80.0)
+        self.assertEqual(evt.userId, 5)
         self.assertFalse((ROOT / "ai_recommendation_service").exists())
         self.assertFalse((ROOT / "personalized_recommendation_tool").exists())
 
