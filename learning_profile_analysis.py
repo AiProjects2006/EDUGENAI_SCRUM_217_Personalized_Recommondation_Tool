@@ -13,10 +13,10 @@ from models import (
 
 STYLE_TO_QUESTION_TYPES: Dict[str, List[str]] = {
     "VISUAL": ["HOTSPOT", "MATCHING", "SORTING", "MCQ"],
-    "INTERACTIVE": ["DRAG_DROP", "SORTING", "MATCHING", "TIMED_QUIZ"],
+    "INTERACTIVE": ["DRAG_DROP", "SORTING", "MATCHING", "POLL"],
     "STEP_BY_STEP": ["TRUE_FALSE", "FILL_BLANK", "MCQ", "SHORT_ANSWER"],
-    "PRACTICE_FIRST": ["MCQ", "TIMED_QUIZ", "CHALLENGE_QUIZ", "TRUE_FALSE"],
-    "ANALYTICAL": ["PROBLEM_SOLVING", "APPLICATION_BASED", "SHORT_ANSWER", "ESSAY"],
+    "PRACTICE_FIRST": ["MCQ", "TRUE_FALSE", "FILL_BLANK", "SHORT_ANSWER"],
+    "ANALYTICAL": ["PROBLEM_SOLVING", "APPLICATION_BASED", "SHORT_ANSWER", "SORTING"],
 }
 
 
@@ -88,116 +88,41 @@ def _select_preferred_question_types(
     return selected[:4]
 
 
+ACTIVITY_MAP_STAGE_BADGES = [
+    ("stage_ocean_explorer", "Ocean Explorer", "twemoji:compass", "Complete Stage 1 – Start Stage (40%+)", 1, 0.96),
+    ("stage_coral_explorer", "Coral Explorer", "twemoji:coral", "Complete Stage 2 – Easy Stage (40%+)", 2, 0.90),
+    ("stage_pearl_guardian", "Pearl Guardian", "twemoji:oyster", "Complete Stage 3 – Medium Stage (40%+)", 3, 0.84),
+    ("stage_deep_sea_master", "Deep Sea Master", "twemoji:whale", "Complete Stage 4 – Hard Stage (40%+)", 4, 0.78),
+    ("stage_ocean_champion", "Ocean Champion", "twemoji:trident-emblem", "Complete Stage 5 – Final Stage (40%+)", 5, 0.72),
+]
+
+
 def _compute_badge_opportunities(profile: StudentLearningProfile) -> List[BadgeOpportunity]:
     earned = set(profile.earnedBadges)
     opportunities: List[BadgeOpportunity] = []
+    next_assigned = False
 
-    if "first_quest" not in earned:
+    for badge_id, badge_name, icon, requirement, stage_num, base_urgency in ACTIVITY_MAP_STAGE_BADGES:
+        if badge_id in earned:
+            continue
+        urgency = round(min(0.99, base_urgency + (0.03 if not next_assigned else 0.0)), 2)
+        next_assigned = True
+        completed_for_stage = min(profile.mapActivitiesDone, stage_num)
+        progress_text = (
+            f"Next Activity Map milestone ({completed_for_stage}/{stage_num} stages)"
+            if urgency >= 0.90 or stage_num <= profile.mapActivitiesDone + 1
+            else f"Stage {stage_num} of 5 • Pass with 40%+"
+        )
         opportunities.append(
             BadgeOpportunity(
-                badgeId="first_quest",
-                badgeName="First Quest",
-                icon="twemoji:star",
-                requirement="Pass 1 Activity Map exercise (40%+)",
-                progressText=f"{profile.mapActivitiesDone}/1 map quests passed",
-                urgency=0.98,
+                badgeId=badge_id,
+                badgeName=badge_name,
+                icon=icon,
+                requirement=requirement,
+                progressText=progress_text,
+                urgency=urgency,
             )
         )
-    elif "quest_explorer" not in earned:
-        remaining = max(0, 3 - profile.mapActivitiesDone)
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="quest_explorer",
-                badgeName="Quest Explorer",
-                icon="twemoji:glowing-star",
-                requirement="Complete 3 Activity Map exercises",
-                progressText=f"{profile.mapActivitiesDone}/3 complete ({remaining} left)",
-                urgency=0.90 if remaining == 1 else 0.78,
-            )
-        )
-
-    best_map_score = max(profile.bestScoreByActivityId.values(), default=profile.averageScore)
-    if "bronze_achiever" not in earned and 0 < best_map_score < 40:
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="bronze_achiever",
-                badgeName="Bronze Starter",
-                icon="twemoji:3rd-place-medal",
-                requirement="Score 40%+ on an Activity Map exercise",
-                progressText=f"Best map score: {round(best_map_score)}%",
-                urgency=0.92,
-            )
-        )
-    elif "silver_achiever" not in earned and best_map_score >= 40:
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="silver_achiever",
-                badgeName="Silver Explorer",
-                icon="twemoji:2nd-place-medal",
-                requirement="Score 60%+ on an Activity Map exercise",
-                progressText=f"Best map score: {round(best_map_score)}%",
-                urgency=0.84,
-            )
-        )
-    elif "gold_achiever" not in earned and best_map_score >= 60:
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="gold_achiever",
-                badgeName="Gold Achiever",
-                icon="twemoji:1st-place-medal",
-                requirement="Score 80%+ on an Activity Map exercise",
-                progressText=f"Best map score: {round(best_map_score)}%",
-                urgency=0.82,
-            )
-        )
-    elif "diamond_master" not in earned and best_map_score >= 80:
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="diamond_master",
-                badgeName="Diamond Mastery",
-                icon="twemoji:gem-stone",
-                requirement="Score 90%+ on an Activity Map exercise",
-                progressText=f"Best map score: {round(best_map_score)}%",
-                urgency=0.80,
-            )
-        )
-
-    if "module_champion" not in earned:
-        opportunities.append(
-            BadgeOpportunity(
-                badgeId="module_champion",
-                badgeName="Module Champion",
-                icon="twemoji:trophy",
-                requirement="Complete all uploaded activities in a module",
-                progressText="Finish a module's Activity Map path",
-                urgency=0.76,
-            )
-        )
-
-    star_targets = [
-        ("math", "Math Whiz", "twemoji:abacus", 30, "Score 60%+ in Math or earn 30+ stars"),
-        ("ict", "ICT Wizard", "twemoji:laptop", 60, "Score 60%+ in ICT or earn 60+ stars"),
-        (
-            "environmental",
-            "Eco Champion",
-            "twemoji:seedling",
-            100,
-            "Score 60%+ in Science/Env or earn 100+ stars",
-        ),
-    ]
-    for bid, bname, icon, target_stars, req_text in star_targets:
-        if bid not in earned:
-            ratio = min(1.0, profile.starsEarned / float(target_stars))
-            opportunities.append(
-                BadgeOpportunity(
-                    badgeId=bid,
-                    badgeName=bname,
-                    icon=icon,
-                    requirement=req_text,
-                    progressText=f"{profile.starsEarned}/{target_stars} stars collected",
-                    urgency=round(0.60 + 0.35 * ratio, 2),
-                )
-            )
 
     opportunities.sort(key=lambda b: b.urgency, reverse=True)
     return opportunities[:4]
@@ -216,7 +141,7 @@ def _build_notes_and_headline(
         notes.append(f"Focus needed in {', '.join(weak)} to lift scores above 60%.")
     if profile.lowScoreActivityIds:
         notes.append(
-            f"{len(profile.lowScoreActivityIds)} Activity Map exercise(s) scored below 60% and are great candidates for a higher-star retry."
+            f"{len(profile.lowScoreActivityIds)} Activity Map exercise(s) scored below 60% and are great candidates for a higher-score retry."
         )
     if strong:
         notes.append(f"Strong mastery in {', '.join(strong)} — ready for {rec_diff.lower()} challenges.")

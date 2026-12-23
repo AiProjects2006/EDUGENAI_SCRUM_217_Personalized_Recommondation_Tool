@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import settings
+from llm_client import ask_recommendation_llm, extract_json_object
 from models import (
     CollectedStudentData,
     LearningProfileAnalysis,
@@ -33,13 +35,11 @@ QTYPE_LABEL_MAP: Dict[str, str] = {
     "MATCHING": "Match the Following",
     "SORTING": "Category Sorting",
     "DRAG_DROP": "Drag & Drop Order",
+    "POLL": "Classroom Poll",
     "HOTSPOT": "Hotspot Activity",
     "SHORT_ANSWER": "Short Answer",
-    "ESSAY": "Structured Essay",
     "PROBLEM_SOLVING": "Problem Solving Exercise",
     "APPLICATION_BASED": "Application-Based Questions",
-    "TIMED_QUIZ": "Timed Quiz",
-    "CHALLENGE_QUIZ": "Challenge Quiz",
 }
 
 _PUBLISHED_COURSE_STATUSES = {"PUBLISHED", "APPROVED", "UNLOCKED", ""}
@@ -262,8 +262,8 @@ def _generate_map_activity_candidates(
             if is_retry and prev_best is not None:
                 if prev_best >= 40:
                     reason = (
-                        f"You previously scored {round(prev_best)}% — score 60%+ on a retry "
-                        "to earn extra stars & Silver/Gold batches!"
+                        f"You previously scored {round(prev_best)}% — retry to sharpen mastery "
+                        "and clear higher Activity Map batches!"
                     )
                 else:
                     reason = (
@@ -447,17 +447,19 @@ def _generate_study_and_badge_candidates(
 
 
 class RecommendationGenerator:
-    """Generates candidate Courses, Activity Map Quests, AI Practice, and Study/Badge Tips."""
+    """Multi-Agent Stage 4 Recommender: builds grounded candidates and runs AI Advisor & Strategist agents."""
 
     def __init__(
         self,
         enable_llm: Optional[bool] = None,
         gemini_client_factory: Optional[Callable[[str], Any]] = None,
         openai_client_factory: Optional[Callable[[str, float], Any]] = None,
+        xai_client_factory: Optional[Callable[[str, float], Any]] = None,
     ) -> None:
         self.enable_llm = settings.enable_llm if enable_llm is None else enable_llm
         self.gemini_client_factory = gemini_client_factory
         self.openai_client_factory = openai_client_factory
+        self.xai_client_factory = xai_client_factory
 
     def generate(
         self,
@@ -499,76 +501,272 @@ class RecommendationGenerator:
         )
         candidates.extend(_generate_study_and_badge_candidates(profile, analysis))
 
-        mascot_tip = self._build_mascot_tip(profile, analysis, candidates)
-        return candidates, mascot_tip
+        enriched_candidates, mascot_tip = self._apply_multi_agent_ai(
+            candidates=candidates,
+            profile=profile,
+            analysis=analysis,
+            courses=courses,
+            modules_by_course=modules_by_course,
+            subject_name_by_id=subject_name_by_id,
+        )
+        return enriched_candidates, mascot_tip
 
-    def _build_mascot_tip(
+    def _build_student_summary(
         self,
         profile: StudentLearningProfile,
         analysis: LearningProfileAnalysis,
-        candidates: List[RecommendationCandidate],
-    ) -> str:
-        fallback = analysis.insightHeadline or (
-            f"Keep exploring {profile.gradeLevel} quests tailored to your learning style!"
-        )
-        if not self.enable_llm:
-            return fallback
-
-        api_gemini = settings.gemini_api_key
-        api_openai = settings.openai_api_key
-        if not api_gemini and not api_openai:
-            return fallback
-
-        summary_ctx = {
+    ) -> Dict[str, Any]:
+        return {
             "name": profile.studentName,
             "grade": profile.gradeLevel,
             "learningStyle": profile.learningStyle,
-            "difficulty": analysis.recommendedDifficulty,
+            "performanceTier": analysis.performanceTier,
+            "recommendedDifficulty": analysis.recommendedDifficulty,
             "avgScore": profile.averageScore,
             "stars": profile.starsEarned,
             "weakSubjects": analysis.weakSubjects,
             "strongSubjects": analysis.strongSubjects,
-            "nextBadge": analysis.badgeOpportunities[0].badgeName if analysis.badgeOpportunities else None,
-            "topTitles": [c.title for c in candidates[:3]],
+            "untouchedSubjects": analysis.untouchedSubjects,
+            "preferredQuestionTypes": analysis.preferredQuestionTypes,
+            "nextBadge": (
+                analysis.badgeOpportunities[0].badgeName
+                if analysis.badgeOpportunities
+                else None
+            ),
         }
-        prompt = (
-            "You are Bubbles, an encouraging dolphin mascot in an educational app for primary school children (Grades 3-5). "
-            "Write ONE cheerful, personalized 1-2 sentence study tip (max 35 words) based strictly on this student profile: "
-            f"{json.dumps(summary_ctx)}. Return plain text only without quotes or markdown."
+
+    def _call_agent(self, prompt: str, max_tokens: int = 700) -> Optional[str]:
+        return ask_recommendation_llm(
+            prompt,
+            enable_llm=self.enable_llm,
+            gemini_api_key=settings.gemini_api_key,
+            openai_api_key=settings.openai_api_key,
+            xai_api_key=settings.xai_api_key,
+            llm_timeout_seconds=settings.llm_timeout_seconds,
+            gemini_client_factory=self.gemini_client_factory,
+            openai_client_factory=self.openai_client_factory,
+            xai_client_factory=self.xai_client_factory,
+            max_tokens=max_tokens,
         )
 
-        if api_gemini:
+    def _run_course_advisor_agent(
+        self,
+        student_ctx: Dict[str, Any],
+        course_candidates: List[RecommendationCandidate],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if not course_candidates:
+            return None, None
+        compact_courses = [
+            {
+                "recommendationId": c.recommendationId,
+                "actionType": c.actionType,
+                "title": c.title,
+                "subject": c.subject,
+                "gradeLevel": c.gradeLevel,
+                "difficulty": c.difficulty,
+            }
+            for c in course_candidates[:10]
+        ]
+        prompt = (
+            "You are the Curriculum & Course Advisor Agent for a Grade 3-5 AI learning platform. "
+            "Given this student profile and available course candidates, select the best courses and write concise, encouraging student-facing reasons.\n"
+            f"Student: {json.dumps(student_ctx)}\n"
+            f"CourseCandidates: {json.dumps(compact_courses)}\n"
+            "Respond ONLY with valid JSON matching:\n"
+            '{"courseSelections": [{"recommendationId": "<id from CourseCandidates>", "reason": "<1 crisp sentence>", "aiFitScore": <number 0-15>}], '
+            '"diagnosticHeadline": "<optional 1-sentence study headline>"}'
+        )
+        raw = self._call_agent(prompt, max_tokens=550)
+        parsed = extract_json_object(raw)
+        if parsed is not None:
+            return parsed, None
+        return None, raw
+
+    def _run_activity_strategist_agent(
+        self,
+        student_ctx: Dict[str, Any],
+        activity_candidates: List[RecommendationCandidate],
+        study_candidates: List[RecommendationCandidate],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        compact_activities = [
+            {
+                "recommendationId": a.recommendationId,
+                "itemType": a.itemType,
+                "actionType": a.actionType,
+                "title": a.title,
+                "subject": a.subject,
+                "activityType": a.activityType,
+                "difficulty": a.difficulty,
+            }
+            for a in (activity_candidates + study_candidates)[:12]
+        ]
+        prompt = (
+            "You are the Activity & Practice Strategist Agent + Bubbles the Dolphin Mascot for Grade 3-5 students. "
+            "Pick the highest-impact Activity Map quests, AI practice exercises, and study tips from ActivityCandidates for this student.\n"
+            f"Student: {json.dumps(student_ctx)}\n"
+            f"ActivityCandidates: {json.dumps(compact_activities)}\n"
+            f"AllowedPracticeTypes: {list(QTYPE_LABEL_MAP.keys())}\n"
+            "Respond ONLY with valid JSON matching:\n"
+            '{"activitySelections": [{"recommendationId": "<id from ActivityCandidates>", "reason": "<1 crisp child-friendly sentence>", "aiFitScore": <number 0-15>}], '
+            '"extraPractice": {"subject": "<subject>", "activityType": "<from AllowedPracticeTypes>", "topic": "<short focused topic>", "reason": "<why this helps>"} | null, '
+            '"mascotTip": "<1-2 cheerful sentences from Bubbles (max 35 words)>" }'
+        )
+        raw = self._call_agent(prompt, max_tokens=650)
+        parsed = extract_json_object(raw)
+        if parsed is not None:
+            return parsed, None
+        return None, raw
+
+    def _apply_multi_agent_ai(
+        self,
+        candidates: List[RecommendationCandidate],
+        profile: StudentLearningProfile,
+        analysis: LearningProfileAnalysis,
+        courses: List[Dict[str, Any]],
+        modules_by_course: Dict[int, List[Dict[str, Any]]],
+        subject_name_by_id: Dict[Any, str],
+    ) -> Tuple[List[RecommendationCandidate], str]:
+        fallback_tip = analysis.insightHeadline or (
+            f"Keep exploring {profile.gradeLevel} quests tailored to your learning style!"
+        )
+        if not self.enable_llm or (
+            not settings.gemini_api_key
+            and not settings.openai_api_key
+            and not settings.xai_api_key
+        ):
+            return candidates, fallback_tip
+
+        student_ctx = self._build_student_summary(profile, analysis)
+        course_items = [c for c in candidates if c.itemType == "COURSE"]
+        activity_items = [c for c in candidates if c.itemType in {"ACTIVITY", "AI_PRACTICE"}]
+        study_items = [c for c in candidates if c.itemType == "STUDY_TIP"]
+
+        course_json: Optional[Dict[str, Any]] = None
+        activity_json: Optional[Dict[str, Any]] = None
+        plain_fallback_text: Optional[str] = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            course_fut = pool.submit(self._run_course_advisor_agent, student_ctx, course_items)
+            act_fut = pool.submit(
+                self._run_activity_strategist_agent,
+                student_ctx,
+                activity_items,
+                study_items,
+            )
+            course_json, course_raw = course_fut.result()
+            activity_json, act_raw = act_fut.result()
+            if act_raw:
+                plain_fallback_text = act_raw.strip().strip('"')
+            elif course_raw:
+                plain_fallback_text = course_raw.strip().strip('"')
+
+        selections_by_id: Dict[str, Dict[str, Any]] = {}
+        for block, key in ((course_json, "courseSelections"), (activity_json, "activitySelections")):
+            if isinstance(block, dict) and isinstance(block.get(key), list):
+                for entry in block[key]:
+                    if isinstance(entry, dict) and entry.get("recommendationId"):
+                        selections_by_id[str(entry["recommendationId"])] = entry
+
+        updated_candidates: List[RecommendationCandidate] = []
+        for cand in candidates:
+            ai_entry = selections_by_id.get(cand.recommendationId)
+            if not ai_entry:
+                updated_candidates.append(cand)
+                continue
+
+            raw_score = ai_entry.get("aiFitScore", 0.0)
             try:
-                if self.gemini_client_factory is not None:
-                    client = self.gemini_client_factory(api_gemini)
-                else:
-                    from google import genai
+                ai_fit = round(max(0.0, min(15.0, float(raw_score))), 1)
+            except (TypeError, ValueError):
+                ai_fit = 0.0
 
-                    client = genai.Client(api_key=api_gemini)
-                resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
-                if resp and getattr(resp, "text", None) and resp.text.strip():
-                    return resp.text.strip().strip('"')
-            except Exception as exc:
-                log.debug("Gemini mascot tip skipped (fallback used): %s", exc)
+            custom_reason = str(ai_entry.get("reason") or "").strip()
+            new_tags = list(cand.tags)
+            if ai_fit > 0 and "AI Pick" not in new_tags:
+                new_tags.append("AI Pick")
+            new_breakdown = dict(cand.scoreBreakdown)
+            if ai_fit > 0:
+                new_breakdown["aiAgentFit"] = ai_fit
 
-        if api_openai:
-            try:
-                if self.openai_client_factory is not None:
-                    oa = self.openai_client_factory(api_openai, settings.llm_timeout_seconds)
-                else:
-                    from openai import OpenAI
-
-                    oa = OpenAI(api_key=api_openai, timeout=settings.llm_timeout_seconds)
-                resp = oa.chat.completions.create(
-                    model="gpt-4.1-mini",
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.5,
-                    max_tokens=90,
+            updated_candidates.append(
+                cand.model_copy(
+                    update={
+                        "reason": custom_reason or cand.reason,
+                        "tags": new_tags,
+                        "scoreBreakdown": new_breakdown,
+                    }
                 )
-                msg = resp.choices[0].message.content
-                if msg and msg.strip():
-                    return msg.strip().strip('"')
-            except Exception as exc:
-                log.debug("OpenAI mascot tip skipped (fallback used): %s", exc)
+            )
 
-        return fallback
+        # Optional extra targeted AI practice created by Activity Strategist Agent
+        extra_practice = (
+            activity_json.get("extraPractice")
+            if isinstance(activity_json, dict)
+            else None
+        )
+        if isinstance(extra_practice, dict) and extra_practice.get("topic"):
+            raw_qtype = str(extra_practice.get("activityType") or "MCQ").upper()
+            if raw_qtype in QTYPE_LABEL_MAP:
+                subj = normalize_subject_name(str(extra_practice.get("subject") or "General"))
+                qlabel = QTYPE_LABEL_MAP[raw_qtype]
+                topic_text = str(extra_practice["topic"]).strip()[:80]
+                practice_id = f"ai-agent-practice-{subj.lower().replace(' ', '-')}-{raw_qtype.lower()}"
+                if all(c.recommendationId != practice_id for c in updated_candidates):
+                    matched_course = next(
+                        (c for c in courses if _course_subject(c, subject_name_by_id) == subj),
+                        courses[0] if courses else None,
+                    )
+                    c_id = int(matched_course.get("courseId") or matched_course.get("id")) if matched_course else None
+                    c_mods = modules_by_course.get(c_id, []) if c_id else []
+                    mod = c_mods[0] if c_mods else None
+                    m_id = int(mod.get("moduleId") or mod.get("id")) if mod else None
+                    mod_title = str(mod.get("title") or topic_text) if mod else topic_text
+                    c_title = str(matched_course.get("title") or f"{subj} ({profile.gradeLevel})") if matched_course else f"{subj} ({profile.gradeLevel})"
+
+                    updated_candidates.append(
+                        RecommendationCandidate(
+                            recommendationId=practice_id,
+                            itemType="AI_PRACTICE",
+                            actionType="GENERATE_PRACTICE",
+                            title=f"AI Practice: {topic_text}",
+                            description=f"AI Coach • {subj} • {qlabel} • {analysis.recommendedDifficulty.title()}",
+                            subject=subj,
+                            gradeLevel=profile.gradeLevel,
+                            difficulty=analysis.recommendedDifficulty,
+                            activityType=raw_qtype,
+                            courseId=c_id,
+                            moduleId=m_id,
+                            courseTitle=c_title,
+                            moduleTitle=mod_title,
+                            icon=SUBJECT_ICON_MAP.get(subj, "twemoji:sparkles"),
+                            targetPath="/generate-activity",
+                            navigationState={
+                                "subject": subj,
+                                "course": c_title,
+                                "courseId": c_id,
+                                "module": mod_title,
+                                "moduleId": m_id,
+                                "topic": topic_text,
+                                "preselectType": qlabel,
+                            },
+                            reason=str(
+                                extra_practice.get("reason")
+                                or f"AI-recommended {qlabel} boost on {topic_text}."
+                            ).strip(),
+                            tags=[subj, "AI Practice", "AI Pick", qlabel],
+                            scoreBreakdown={"aiAgentFit": 10.0},
+                        )
+                    )
+
+        ai_mascot = (
+            str(activity_json.get("mascotTip") or "").strip().strip('"')
+            if isinstance(activity_json, dict)
+            else ""
+        )
+        ai_headline = (
+            str(course_json.get("diagnosticHeadline") or "").strip().strip('"')
+            if isinstance(course_json, dict)
+            else ""
+        )
+        mascot_tip = ai_mascot or plain_fallback_text or ai_headline or fallback_tip
+        return updated_candidates, mascot_tip

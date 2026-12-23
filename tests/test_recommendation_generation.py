@@ -1,6 +1,7 @@
 """Tests for Stage 4: Recommendation Generation."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from config import settings
 from learning_profile_analysis import LearningProfileAnalyzer
 from models import CollectedStudentData
 from recommendation_generation import RecommendationGenerator
+from recommendation_ranking import RecommendationRanker
 from student_learning_profile import StudentLearningProfileBuilder
 
 
@@ -47,11 +49,11 @@ def _build_stage1_to_3_fixtures():
             {"activityId": 399, "moduleId": 201, "displayOrder": 3, "title": "Student Generated Quiz", "activityType": "MCQ", "status": "PUBLISHED", "createdByRole": "STUDENT"},
         ],
         progressSummary={
-            "starsEarned": 25,
+            "starsEarned": 0,
             "mapActivitiesDone": 1,
             "averageScore": 45.0,
             "subjectProgress": {"Mathematics": {"percentage": 35.0}, "Environmental Studies": {"percentage": 90.0}},
-            "badges": [{"id": "first_quest", "earned": True}, {"id": "quest_explorer", "earned": False}],
+            "badges": [{"id": "stage_ocean_explorer", "earned": True}, {"id": "stage_coral_explorer", "earned": False}],
         },
         progressHistory=[
             {"activityId": 301, "moduleId": 201, "subjectName": "Mathematics", "scorePercentage": 45.0, "isPassed": True},
@@ -113,7 +115,9 @@ class RecommendationGenerationTests(unittest.TestCase):
                 )
             )
 
-        patched_settings = replace(settings, gemini_api_key="fake-gemini", openai_api_key="")
+        patched_settings = replace(
+            settings, gemini_api_key="fake-gemini", openai_api_key="", xai_api_key=""
+        )
         with patch("recommendation_generation.settings", patched_settings):
             gen_ok = RecommendationGenerator(enable_llm=True, gemini_client_factory=fake_gemini_ok)
             _, tip_ok = gen_ok.generate(data, profile, analysis)
@@ -125,6 +129,128 @@ class RecommendationGenerationTests(unittest.TestCase):
             gen_fail = RecommendationGenerator(enable_llm=True, gemini_client_factory=fake_gemini_fail)
             _, tip_fallback = gen_fail.generate(data, profile, analysis)
             self.assertEqual(tip_fallback, analysis.insightHeadline)
+
+    def test_xai_grok_fallback_when_gemini_and_openai_unavailable(self) -> None:
+        data, profile, analysis = _build_stage1_to_3_fixtures()
+        seen_models = []
+
+        def fake_xai_factory(api_key: str, _timeout: float):
+            self.assertEqual(api_key, "fake-xai-key")
+
+            def create(**kwargs):
+                seen_models.append(kwargs.get("model"))
+                msgs = kwargs.get("messages") or []
+                prompt_text = msgs[0]["content"] if msgs else ""
+                if "Curriculum & Course Advisor Agent" in prompt_text:
+                    payload = {
+                        "courseSelections": [
+                            {
+                                "recommendationId": "course-101",
+                                "reason": "Stay on track with Fractions & Decimals!",
+                                "aiFitScore": 12,
+                            }
+                        ]
+                    }
+                else:
+                    payload = {
+                        "activitySelections": [
+                            {
+                                "recommendationId": "map-activity-301",
+                                "reason": "Retry Half & Quarter Quiz to push above 60%!",
+                                "aiFitScore": 13,
+                            }
+                        ],
+                        "mascotTip": "Grok tip: retry Half & Quarter Quiz next for more Math stars!",
+                    }
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+                )
+
+            return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+        patched_settings = replace(
+            settings, gemini_api_key="", openai_api_key="", xai_api_key="fake-xai-key"
+        )
+        with patch("llm_client.settings", patched_settings), patch(
+            "recommendation_generation.settings", patched_settings
+        ):
+            gen = RecommendationGenerator(enable_llm=True, xai_client_factory=fake_xai_factory)
+            candidates, tip = gen.generate(data, profile, analysis)
+
+        self.assertEqual(seen_models, ["grok-4", "grok-4"])
+        self.assertEqual(tip, "Grok tip: retry Half & Quarter Quiz next for more Math stars!")
+        by_id = {c.recommendationId: c for c in candidates}
+        self.assertEqual(by_id["course-101"].scoreBreakdown.get("aiAgentFit"), 12.0)
+        self.assertEqual(by_id["map-activity-301"].scoreBreakdown.get("aiAgentFit"), 13.0)
+
+    def test_multi_agent_llm_recommends_and_boosts_courses_and_activities(self) -> None:
+        data, profile, analysis = _build_stage1_to_3_fixtures()
+
+        def fake_multi_agent_gemini(_key: str):
+            def generate_content(*, contents: str, **_kw):
+                if "Curriculum & Course Advisor Agent" in contents:
+                    return SimpleNamespace(
+                        text=json.dumps(
+                            {
+                                "courseSelections": [
+                                    {
+                                        "recommendationId": "course-102",
+                                        "reason": "Visual ICT modules will boost your confidence fast!",
+                                        "aiFitScore": 14,
+                                    }
+                                ],
+                                "diagnosticHeadline": "Focus on Fractions first, then explore Digital Tools!",
+                            }
+                        )
+                    )
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "activitySelections": [
+                                {
+                                    "recommendationId": "map-activity-302",
+                                    "reason": "Visual Hotspot quest matched to your VISUAL style!",
+                                    "aiFitScore": 15,
+                                }
+                            ],
+                            "extraPractice": {
+                                "subject": "Mathematics",
+                                "activityType": "HOTSPOT",
+                                "topic": "Visual Fraction Bars",
+                                "reason": "Hands-on hotspot practice to turn 45% into 80%+!",
+                            },
+                            "mascotTip": "Try the Visual Fraction Bars Hotspot next to power up your Math stars!",
+                        }
+                    )
+                )
+
+            return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+        patched_settings = replace(
+            settings, gemini_api_key="fake-gemini", openai_api_key="", xai_api_key=""
+        )
+        with patch("llm_client.settings", patched_settings), patch(
+            "recommendation_generation.settings", patched_settings
+        ):
+            gen = RecommendationGenerator(
+                enable_llm=True, gemini_client_factory=fake_multi_agent_gemini
+            )
+            candidates, tip = gen.generate(data, profile, analysis)
+
+        self.assertEqual(tip, "Try the Visual Fraction Bars Hotspot next to power up your Math stars!")
+        by_id = {c.recommendationId: c for c in candidates}
+        self.assertEqual(by_id["course-102"].reason, "Visual ICT modules will boost your confidence fast!")
+        self.assertEqual(by_id["course-102"].scoreBreakdown.get("aiAgentFit"), 14.0)
+        self.assertIn("AI Pick", by_id["course-102"].tags)
+        self.assertEqual(by_id["map-activity-302"].scoreBreakdown.get("aiAgentFit"), 15.0)
+        self.assertIn("ai-agent-practice-mathematics-hotspot", by_id)
+
+        ranked = RecommendationRanker().rank(candidates, profile, analysis)
+        for item in ranked:
+            self.assertLessEqual(item.priorityScore, 100.0)
+            self.assertAlmostEqual(
+                item.priorityScore, round(sum(item.scoreBreakdown.values()), 1), places=1
+            )
 
 
 if __name__ == "__main__":

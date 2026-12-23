@@ -190,6 +190,15 @@ class RecommendationRanker:
                 ),
                 "badgeOpportunity": _badge_opportunity_score(item, analysis),
             }
+            base_sum = sum(breakdown.values())
+            raw_ai_fit = (
+                float(item.scoreBreakdown.get("aiAgentFit", 0.0) or 0.0)
+                if item.scoreBreakdown
+                else 0.0
+            )
+            capped_ai_fit = round(max(0.0, min(raw_ai_fit, max(0.0, 100.0 - base_sum))), 1)
+            if capped_ai_fit > 0:
+                breakdown["aiAgentFit"] = capped_ai_fit
             total = round(min(100.0, max(0.0, sum(breakdown.values()))), 1)
             scored.append(
                 item.model_copy(

@@ -54,7 +54,7 @@ class LearningProfileAnalysisTests(unittest.TestCase):
                 "FILL_BLANK": {"attempts": 2, "averageScore": 40.0},
                 "HOTSPOT": {"attempts": 1, "averageScore": 85.0},
             },
-            earnedBadges=["first_quest", "bronze_achiever"],
+            earnedBadges=["stage_ocean_explorer", "stage_coral_explorer"],
             lowScoreActivityIds=[301],
             bestScoreByActivityId={"301": 45.0},
         )
@@ -69,8 +69,8 @@ class LearningProfileAnalysisTests(unittest.TestCase):
         # Weak question format FILL_BLANK prioritized alongside VISUAL formats
         self.assertEqual(analysis.preferredQuestionTypes[0], "FILL_BLANK")
         self.assertIn("HOTSPOT", analysis.preferredQuestionTypes)
-        # 2/3 map done -> quest_explorer should be highest urgency (0.90)
-        self.assertEqual(analysis.badgeOpportunities[0].badgeId, "quest_explorer")
+        # Next unearned Activity Map batch is Stage 3 Pearl Guardian
+        self.assertEqual(analysis.badgeOpportunities[0].badgeId, "stage_pearl_guardian")
         self.assertIn("Mathematics", analysis.insightHeadline)
 
     def test_explicit_hard_preference_steps_down_when_struggling(self) -> None:
@@ -88,7 +88,7 @@ class LearningProfileAnalysisTests(unittest.TestCase):
         starter_analysis = self.analyzer.analyze(starter)
         self.assertEqual(starter_analysis.performanceTier, "STARTER")
         self.assertEqual(starter_analysis.recommendedDifficulty, "EASY")
-        self.assertEqual(starter_analysis.badgeOpportunities[0].badgeId, "first_quest")
+        self.assertEqual(starter_analysis.badgeOpportunities[0].badgeId, "stage_ocean_explorer")
 
         advanced = StudentLearningProfile(
             userId=2,
@@ -98,7 +98,12 @@ class LearningProfileAnalysisTests(unittest.TestCase):
             averageScore=91.0,
             starsEarned=80,
             mapActivitiesDone=4,
-            earnedBadges=["first_quest", "bronze_achiever", "silver_achiever", "gold_achiever", "quest_explorer"],
+            earnedBadges=[
+                "stage_ocean_explorer",
+                "stage_coral_explorer",
+                "stage_pearl_guardian",
+                "stage_deep_sea_master",
+            ],
             bestScoreByActivityId={"1": 91.0},
             subjectStats={
                 "Mathematics": SubjectLearningStat(
@@ -111,7 +116,7 @@ class LearningProfileAnalysisTests(unittest.TestCase):
         self.assertEqual(adv_analysis.recommendedDifficulty, "HARD")
         self.assertEqual(adv_analysis.preferredQuestionTypes[0], "PROBLEM_SOLVING")
         badge_ids = [b.badgeId for b in adv_analysis.badgeOpportunities]
-        self.assertIn("diamond_master", badge_ids)
+        self.assertIn("stage_ocean_champion", badge_ids)
 
 
 if __name__ == "__main__":
