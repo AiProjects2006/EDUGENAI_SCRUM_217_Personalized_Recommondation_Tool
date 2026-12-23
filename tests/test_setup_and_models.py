@@ -2,13 +2,14 @@
 
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from config import Settings, settings
+from config import Settings, load_env_configuration, settings
 from models import (
     ActivityCompletedEvent,
     BadgeOpportunity,
@@ -27,7 +28,7 @@ from models import (
 class SetupAndModelsTests(unittest.TestCase):
     def test_settings_defaults_match_microservices_architecture(self) -> None:
         cfg = Settings()
-        self.assertEqual(cfg.port, 8089)
+        self.assertEqual(cfg.port, 8092)
         self.assertEqual(cfg.tool_port, 8001)
         self.assertEqual(cfg.user_service_url, "http://localhost:8081")
         self.assertEqual(cfg.course_service_url, "http://localhost:8082")
@@ -36,11 +37,36 @@ class SetupAndModelsTests(unittest.TestCase):
         self.assertEqual(cfg.settings_service_url, "http://localhost:8084")
         self.assertEqual(cfg.progress_service_url, "http://localhost:8088")
         self.assertEqual(cfg.notification_service_url, "")
-        self.assertEqual(cfg.db_type, "auto")
         self.assertEqual(cfg.mysql_database, "recommendation_db")
         self.assertEqual(cfg.redis_host, "localhost")
         self.assertEqual(cfg.redis_port, 6379)
         self.assertEqual(cfg.cache_ttl_seconds, 900)
+
+    def test_load_env_configuration_supports_file_and_folder_with_fallback(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_file = root / "local.env"
+            fallback_file = root / "fallback.env"
+            local_file.write_text("GEMINI_API_KEY=local-gem\nOPENAI_API_KEY=\n", encoding="utf-8")
+            fallback_file.write_text(
+                "GEMINI_API_KEY=fb-gem\nOPENAI_API_KEY=fb-oa\nXAI_API_KEY=fb-xai\n",
+                encoding="utf-8",
+            )
+            env_map = {}
+            loaded = load_env_configuration(local_file, fallback_file, environ=env_map)
+            self.assertEqual(loaded, [local_file, fallback_file])
+            self.assertEqual(env_map["GEMINI_API_KEY"], "local-gem")
+            self.assertEqual(env_map["OPENAI_API_KEY"], "fb-oa")
+            self.assertEqual(env_map["XAI_API_KEY"], "fb-xai")
+
+            env_dir = root / ".env_dir"
+            env_dir.mkdir()
+            (env_dir / ".env.ai").write_text("XAI_API_KEY=dir-xai\n", encoding="utf-8")
+            dir_map = {}
+            dir_loaded = load_env_configuration(env_dir, fallback_file, environ=dir_map)
+            self.assertEqual(dir_loaded, [env_dir / ".env.ai", fallback_file])
+            self.assertEqual(dir_map["XAI_API_KEY"], "dir-xai")
+            self.assertEqual(dir_map["GEMINI_API_KEY"], "fb-gem")
 
     def test_collected_student_data_and_profile_defaults(self) -> None:
         ctx = ClientContextPayload(studentName="Nethmi", gradeLevel="Grade 4")

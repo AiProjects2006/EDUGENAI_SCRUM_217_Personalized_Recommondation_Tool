@@ -168,7 +168,7 @@ class RecommendationBundleResponse(RecommendationToolOutput):
     """Persisted or cached recommendation bundle returned to downstream services."""
 
     cacheHit: bool = False
-    storageBackend: str = "sqlite"
+    storageBackend: str = "mysql"
 
 
 class RecommendationFeedbackRequest(BaseModel):

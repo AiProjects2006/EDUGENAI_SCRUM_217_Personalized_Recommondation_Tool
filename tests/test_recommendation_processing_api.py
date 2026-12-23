@@ -6,7 +6,6 @@ import asyncio
 import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from fastapi.testclient import TestClient
 import httpx
@@ -26,7 +25,6 @@ from models import (
 )
 from notification_client import emit_recommendation_notification
 from pipeline import RecommendationPipeline
-from recommendation_db import RecommendationDatabase
 from recommendation_generation import RecommendationGenerator
 from recommendation_processing import RecommendationProcessor
 from redis_cache import RecommendationRedisCache
@@ -170,16 +168,53 @@ class _InMemoryRedisSpy:
         self.data.pop(key, None)
 
 
+class _FakeMySQLDatabase:
+    """Small MySQL-shaped test double; production uses RecommendationDatabase."""
+
+    backend = "mysql"
+
+    def __init__(self) -> None:
+        self.bundle = None
+        self.dismissed_ids: set[str] = set()
+
+    def get_dismissed_ids(self, _user_id: int) -> set[str]:
+        return set(self.dismissed_ids)
+
+    def save_bundle(self, bundle: RecommendationToolOutput) -> None:
+        self.bundle = bundle
+
+    def get_saved_profile(self, user_id: int):
+        if self.bundle is None:
+            return None
+        return {
+            "userId": user_id,
+            "profile": self.bundle.profile.model_dump(),
+            "analysis": self.bundle.analysis.model_dump(),
+            "mascotTip": self.bundle.mascotTip,
+            "updatedAt": self.bundle.generatedAt,
+            "storageBackend": self.backend,
+        }
+
+    def record_feedback(
+        self,
+        recommendation_id: str,
+        action: str,
+        user_id: int | None = None,
+        rating: int | None = None,
+        comment: str | None = None,
+    ) -> int | None:
+        del rating, comment
+        if action == "DISMISSED":
+            self.dismissed_ids.add(recommendation_id)
+        return user_id
+
+
 class RecommendationProcessingAndApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.sqlite_path = str(Path(self.temp_dir.name) / "api_test.sqlite")
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
+        pass
 
     def _build_processor(self, counter: dict[str, int] | None = None, emitted: list[int] | None = None):
-        db = RecommendationDatabase(db_type="sqlite", sqlite_path=self.sqlite_path)
+        db = _FakeMySQLDatabase()
         cache = RecommendationRedisCache(ttl_seconds=300, client=_InMemoryRedisSpy())
         pipeline = RecommendationPipeline(
             collector=StudentDataCollector(transport=_mock_microservices_transport(counter)),
@@ -306,7 +341,7 @@ class RecommendationProcessingAndApiTests(unittest.TestCase):
         health_resp = client.get("/health")
         self.assertEqual(health_resp.status_code, 200)
         self.assertEqual(health_resp.json()["status"], "UP")
-        self.assertEqual(health_resp.json()["recommendationDb"], "sqlite")
+        self.assertEqual(health_resp.json()["recommendationDb"], "mysql")
         self.assertEqual(health_resp.json()["redisCache"], "redis")
 
         gen_resp = client.post(

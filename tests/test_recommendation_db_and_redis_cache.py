@@ -1,10 +1,9 @@
-"""Tests for Recommendation DB (MySQL/SQLite) & Redis Cache (TTL + Invalidation)."""
+"""Tests for mandatory MySQL persistence and Redis caching."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from models import CollectedStudentData, RecommendationBundleResponse
+from models import CollectedStudentData
 from pipeline import RecommendationPipeline
 from recommendation_db import RecommendationDatabase
 from recommendation_generation import RecommendationGenerator
@@ -79,63 +78,6 @@ class _FakeRedisClient:
 
 
 class RecommendationDbAndCacheTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.sqlite_path = str(Path(self.temp_dir.name) / "rec_test.sqlite")
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def test_sqlite_persistence_dismissal_preservation_and_feedback(self) -> None:
-        data, pipeline, output = _build_ranked_output(user_id=42)
-        db = RecommendationDatabase(db_type="sqlite", sqlite_path=self.sqlite_path)
-        self.assertEqual(db.backend, "sqlite")
-
-        db.save_bundle(output)
-
-        saved_profile = db.get_saved_profile(42)
-        self.assertIsNotNone(saved_profile)
-        self.assertEqual(saved_profile["profile"]["studentName"], "Nethmi Perera")
-        self.assertEqual(saved_profile["storageBackend"], "sqlite")
-
-        saved_recs = db.get_saved_recommendations(42)
-        self.assertEqual(len(saved_recs), len(output.recommendations))
-        self.assertEqual(saved_recs[0].rank, 1)
-
-        rebuilt_bundle = db.get_saved_bundle(42)
-        self.assertIsInstance(rebuilt_bundle, RecommendationBundleResponse)
-        self.assertFalse(rebuilt_bundle.cacheHit)
-
-        # Record DISMISSED feedback without explicit user_id -> resolves user 42 from DB
-        dismissed_id = output.recommendations[-1].recommendationId
-        resolved_uid = db.record_feedback(
-            dismissed_id,
-            action="DISMISSED",
-            rating=2,
-            comment="Already completed in class",
-        )
-        self.assertEqual(resolved_uid, 42)
-        self.assertIn(dismissed_id, db.get_dismissed_ids(42))
-
-        fb_rows = db.get_feedback_history(42)
-        self.assertEqual(len(fb_rows), 1)
-        self.assertEqual(fb_rows[0]["action"], "DISMISSED")
-        self.assertEqual(fb_rows[0]["rating"], 2)
-
-        # Regenerating without filtering keeps DISMISSED hidden and sticky in DB
-        db.save_bundle(output)
-        self.assertIn(dismissed_id, db.get_dismissed_ids(42))
-        active_after_regen = [r.recommendationId for r in db.get_saved_recommendations(42)]
-        self.assertNotIn(dismissed_id, active_after_regen)
-
-        # Full pipeline honors dismissed_ids from DB
-        filtered_output = pipeline.run_from_collected(
-            data, dismissed_ids=db.get_dismissed_ids(42)
-        )
-        self.assertNotIn(
-            dismissed_id, [r.recommendationId for r in filtered_output.recommendations]
-        )
-
     def test_mysql_backend_initialization_and_upsert_queries(self) -> None:
         executed_sql: list[str] = []
 
@@ -178,8 +120,6 @@ class RecommendationDbAndCacheTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {"pymysql": fake_pymysql}):
             db = RecommendationDatabase(
-                db_type="mysql",
-                sqlite_path=self.sqlite_path,
                 mysql_database="recommendation_db",
             )
             self.assertEqual(db.backend, "mysql")
@@ -191,6 +131,19 @@ class RecommendationDbAndCacheTests(unittest.TestCase):
         self.assertIn("CREATE DATABASE IF NOT EXISTS `recommendation_db`", joined)
         self.assertIn("ON DUPLICATE KEY UPDATE", joined)
         self.assertIn("INSERT INTO recommendation_feedback", joined)
+
+    def test_mysql_is_required_when_connection_fails(self) -> None:
+        def fail_connect(**_kw):
+            raise ConnectionError("MySQL offline")
+
+        failing_pymysql = type(
+            "FailingPyMySQLModule",
+            (),
+            {"connect": staticmethod(fail_connect)},
+        )()
+        with patch.dict(sys.modules, {"pymysql": failing_pymysql}):
+            with self.assertRaisesRegex(RuntimeError, "MySQL is required"):
+                RecommendationDatabase()
 
     def test_redis_cache_ttl_bundle_roundtrip_and_invalidation(self) -> None:
         fake_client = _FakeRedisClient()
@@ -206,38 +159,24 @@ class RecommendationDbAndCacheTests(unittest.TestCase):
         self.assertEqual(cached.userId, 42)
         self.assertEqual(len(cached.recommendations), len(output.recommendations))
 
-        # Invalidating removes both Redis and fallback cache entries
+        # Invalidating removes the Redis entry
         cache.invalidate(42)
         self.assertIsNone(cache.get_bundle(42))
 
         # Expired TTL returns None
         cache.set_bundle(output, ttl_seconds=10)
         fake_client.now += 15.0
-        with patch("redis_cache.time.monotonic", return_value=1000.0):
-            cache._memory_fallback[cache._key(42)] = (999.0, output.model_dump_json())
-            self.assertIsNone(cache.get(42))
+        self.assertIsNone(cache.get(42))
 
-    def test_redis_cache_memory_fallback_and_expiry_when_redis_unavailable(self) -> None:
-        clock = [10.0]
+    def test_redis_is_required_when_unavailable(self) -> None:
         unreachable_client = _FakeRedisClient(fail_ping=True)
 
         with patch("redis.Redis", side_effect=ConnectionError("Redis offline")):
-            auto_fallback = RecommendationRedisCache(ttl_seconds=5)
-            self.assertEqual(auto_fallback.backend, "memory")
+            with self.assertRaisesRegex(RuntimeError, "Redis is required"):
+                RecommendationRedisCache(ttl_seconds=5)
 
-        with patch("redis_cache.time.monotonic", side_effect=lambda: clock[0]):
-            cache = RecommendationRedisCache(ttl_seconds=5, client=unreachable_client)
-            self.assertEqual(cache.backend, "memory")
-
-            cache.set(77, '{"hello": "world"}', ttl_seconds=5)
-            self.assertEqual(cache.get(77), '{"hello": "world"}')
-
-            clock[0] = 16.0
-            self.assertIsNone(cache.get(77))
-
-            cache.set(77, '{"hello": "again"}', ttl_seconds=30)
-            cache.invalidate_users([77])
-            self.assertIsNone(cache.get(77))
+        with self.assertRaisesRegex(RuntimeError, "Redis is required"):
+            RecommendationRedisCache(ttl_seconds=5, client=unreachable_client)
 
 
 if __name__ == "__main__":
